@@ -31,6 +31,7 @@ class FakePunto(Punto):
         self.screen = ''
         self.cur_group = group
         self.echo = []
+        self.ev_srv, self.ev_got = 0, 0.0
 
     def group(self):
         return self.cur_group

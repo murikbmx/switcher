@@ -237,8 +237,10 @@ class Punto:
         self.pending = []       # индексы коротких слов в tail, ждущих решения
         self.last_fix = None    # (start_index, исходная группа) последнего автоисправления
         self.ignoring = False
+        self.ev_srv, self.ev_got = 0, 0.0
         self._bus = None            # соединение D-Bus (gi), False — нет gi
-        self.dbus_retry_at = 0.0    # когда снова пробовать D-Bus
+        self.ext_checked_at = -1e9   # когда проверяли расширение GNOME
+        self.ext_ok = False
         self.focus = None
         self.excluded = False
 
@@ -345,24 +347,54 @@ class Punto:
         xlib.XFlush(self.dpy)
         return True
 
+    def extension_available(self):
+        """Отвечает ли расширение GNOME (проверка не чаще раза в минуту)."""
+        now = time.time()
+        if now < self.ext_checked_at + 60:
+            return self.ext_ok
+        self.ext_checked_at = now
+        self.ext_ok = False
+        try:
+            from gi.repository import Gio
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+            bus.call_sync('org.gnome.Shell', '/com/github/murikbmx/Switcher',
+                          'com.github.murikbmx.Switcher', 'Current',
+                          None, None, 0, 300, None)
+            self.ext_ok = True
+        except Exception:
+            try:
+                self.ext_ok = subprocess.run(
+                    ['gdbus', 'call', '--session', '--dest', 'org.gnome.Shell',
+                     '--object-path', '/com/github/murikbmx/Switcher', '--method',
+                     'com.github.murikbmx.Switcher.Current'],
+                    capture_output=True, timeout=1).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if not self.ext_ok:
+            log.warning('расширение GNOME недоступно по D-Bus')
+        return self.ext_ok
+
+    def lock_group(self, target):
+        xlib.XkbLockGroup(self.dpy, XKB_USE_CORE_KBD, target)
+        xlib.XSync(self.dpy, False)
+
     def set_group(self, target):
         if self.group() == target:
             return
         method = self.cfg['switch_method']
-        if method in ('auto', 'dbus') and time.time() >= self.dbus_retry_at:
-            if self.switch_dbus(target) and self.wait_group(target):
-                return
-            if method == 'auto':
-                self.dbus_retry_at = time.time() + 60   # расширения нет — попробуем позже
-                log.warning('расширение GNOME недоступно по D-Bus, '
-                            'переключаю сочетанием клавиш')
+        if method in ('auto', 'dbus') and self.extension_available():
+            # Сами переключаем группу XKB — мгновенно, без главного цикла GNOME
+            # (он бывает занят сотни мс), — и асинхронно сообщаем GNOME,
+            # чтобы обновились индикатор и порядок Super+Space.
+            self.lock_group(target)
+            self.switch_dbus(target)
+            return
         if method in ('auto', 'hotkey', 'gnome') and self.switch_hotkey() \
                 and self.wait_group(target):
             return
         log.warning('раскладка не переключилась через GNOME, переключаю через XKB '
                     '(индикатор GNOME может не совпадать)')
-        xlib.XkbLockGroup(self.dpy, XKB_USE_CORE_KBD, target)
-        xlib.XSync(self.dpy, False)
+        self.lock_group(target)
 
     # ---------------- перенабор
 
@@ -377,9 +409,12 @@ class Punto:
             return False
         n = self.screen_len(start)
         self.ignoring = True
+        t0 = time.monotonic()
         for _ in range(n):
             self.tap(KC_BACKSPACE)
+        t1 = time.monotonic()
         self.set_group(target_group)
+        t2 = time.monotonic()
         for e in self.tail[start:]:
             if e is SPACE:
                 self.tap(KC_SPACE)
@@ -387,6 +422,16 @@ class Punto:
                 for kc, shift in e.keys:
                     self.tap(kc, shift)
                 e.group = target_group
+        t3 = time.monotonic()
+        if self.ev_srv:
+            now_srv = int(time.monotonic() * 1000) & 0xffffffff
+            deliver = (now_srv - self.ev_srv) - (t3 - self.ev_got) * 1000
+        else:
+            deliver = float('nan')
+        log.info('исправление: доставка %.0f, решение %.0f, стирание %.0f, '
+                 'переключение %.0f, набор %.0f мс (символов %d)',
+                 deliver, (t0 - self.ev_got) * 1000, (t1 - t0) * 1000,
+                 (t2 - t1) * 1000, (t3 - t2) * 1000, n)
         self.tap(KC_MARKER)
         return True
 
@@ -530,9 +575,10 @@ class Punto:
     def worker(self):
         ev = ctypes.create_string_buffer(192)
         while True:
-            etype, kc = self.q.get()
+            etype, kc, srv, got = self.q.get()
             if etype is None:
                 return
+            self.ev_srv, self.ev_got = srv, got
             try:
                 self.handle(etype, kc)
             except Exception:
@@ -561,7 +607,7 @@ class Punto:
         def callback(_closure, data):
             d = data.contents
             if d.category == XRECORD_FROM_SERVER and d.data_len:
-                self.q.put((d.data[0] & 0x7f, d.data[1]))
+                self.q.put((d.data[0] & 0x7f, d.data[1], d.server_time, time.monotonic()))
             xtst.XRecordFreeData(data)
 
         self._cb = RECORD_CB(callback)
@@ -588,7 +634,7 @@ class Punto:
         t.start()
         while t.is_alive():
             t.join(0.5)
-        self.q.put((None, None))
+        self.q.put((None, None, 0, 0))
 
 
 def build_engine(cfg):
