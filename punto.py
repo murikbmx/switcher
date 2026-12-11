@@ -49,7 +49,7 @@ DEFAULT_CONFIG = {
     'min_len': 3,
     'heuristic_min_len': 5,
     'margin': 1.2,
-    'key_delay_ms': 4,
+    'key_delay_ms': 1,
     'notify': True,
 }
 
@@ -209,6 +209,14 @@ class Token:
 SPACE = 'space'
 
 
+class Item:
+    """Символ на экране; сравнивается по идентичности объекта."""
+    __slots__ = ('kc', 'shift', 'group')
+
+    def __init__(self, kc, shift, group):
+        self.kc, self.shift, self.group = kc, shift, group
+
+
 class Punto:
     def __init__(self, cfg, engine):
         self.cfg = cfg
@@ -238,6 +246,8 @@ class Punto:
         self.last_fix = None    # (start_index, исходная группа) последнего автоисправления
         self.ignoring = False
         self.ev_srv, self.ev_got = 0, 0.0
+        self.injected, self.window, self.fix = [], [], None
+        self.switch_ms = 0.0
         self._bus = None            # соединение D-Bus (gi), False — нет gi
         self.ext_ok = False         # отвечает ли расширение GNOME (см. ext_watch)
         self.focus = None
@@ -283,13 +293,17 @@ class Punto:
             win = parent.value
         return ''
 
+    def fake(self, kc, press):
+        xtst.XTestFakeKeyEvent(self.dpy, kc, press, 0)
+        self.injected.append((KEY_PRESS if press else KEY_RELEASE, kc))
+
     def tap(self, kc, shift=False):
         if shift:
-            xtst.XTestFakeKeyEvent(self.dpy, 50, True, 0)
-        xtst.XTestFakeKeyEvent(self.dpy, kc, True, 0)
-        xtst.XTestFakeKeyEvent(self.dpy, kc, False, 0)
+            self.fake(50, True)
+        self.fake(kc, True)
+        self.fake(kc, False)
         if shift:
-            xtst.XTestFakeKeyEvent(self.dpy, 50, False, 0)
+            self.fake(50, False)
         xlib.XFlush(self.dpy)
         time.sleep(self.delay)
 
@@ -340,9 +354,9 @@ class Punto:
         if not self.switch_keys:
             return False
         for kc in self.switch_keys:
-            xtst.XTestFakeKeyEvent(self.dpy, kc, True, 0)
+            self.fake(kc, True)
         for kc in reversed(self.switch_keys):
-            xtst.XTestFakeKeyEvent(self.dpy, kc, False, 0)
+            self.fake(kc, False)
         xlib.XFlush(self.dpy)
         return True
 
@@ -399,42 +413,145 @@ class Punto:
 
     # ---------------- перенабор
 
-    def screen_len(self, start):
-        return sum(1 if e is SPACE else len(e.keys) for e in self.tail[start:])
+    # Экран моделируется списком элементов Item: что стоит после начала tail.
+    # Пока идёт наша вставка, пользователь может печатать дальше; XRecord
+    # отдаёт его и наши события в том порядке, в каком их получило окно,
+    # поэтому после вставки можно восстановить, что на экране на самом деле,
+    # и допечатать разницу.
 
-    def retype(self, start, target_group):
+    def screen_items(self):
+        items = []
+        for e in self.tail:
+            if e is SPACE:
+                items.append(Item(KC_SPACE, False, None))
+            else:
+                items.extend(Item(kc, sh, e.group) for kc, sh in e.keys)
+        return items
+
+    def retype(self, start, target_group, reset_after=False):
         """Стереть tail[start:], переключить раскладку и набрать заново."""
         # Модификаторы, которые пользователь ещё держит, мешают вставке
         if self.mods - {KC_CAPS}:
             log.debug('модификатор зажат, пропускаю')
             return False
-        n = self.screen_len(start)
-        self.ignoring = True
+        items = self.screen_items()
+        pos = sum(1 if e is SPACE else len(e.keys) for e in self.tail[:start])
+        insert = [Item(it.kc, it.shift, None if it.kc == KC_SPACE else target_group)
+                  for it in items[pos:]]
         t0 = time.monotonic()
-        for _ in range(n):
-            self.tap(KC_BACKSPACE)
+        self.inject(items, len(items) - pos, insert, target_group, reset_after,
+                    switch=True, attempt=0)
         t1 = time.monotonic()
-        self.set_group(target_group)
-        t2 = time.monotonic()
-        for e in self.tail[start:]:
-            if e is SPACE:
-                self.tap(KC_SPACE)
-            else:
-                for kc, shift in e.keys:
-                    self.tap(kc, shift)
-                e.group = target_group
-        t3 = time.monotonic()
         if self.ev_srv:
             now_srv = int(time.monotonic() * 1000) & 0xffffffff
-            deliver = (now_srv - self.ev_srv) - (t3 - self.ev_got) * 1000
+            deliver = (now_srv - self.ev_srv) - (t1 - self.ev_got) * 1000
         else:
             deliver = float('nan')
-        log.info('исправление: доставка %.0f, решение %.0f, стирание %.0f, '
-                 'переключение %.0f, набор %.0f мс (символов %d)',
+        log.info('исправление: доставка %.0f, решение %.0f, вставка %.0f '
+                 '(из них переключение %.0f) мс, символов %d',
                  deliver, (t0 - self.ev_got) * 1000, (t1 - t0) * 1000,
-                 (t2 - t1) * 1000, (t3 - t2) * 1000, n)
-        self.tap(KC_MARKER)
+                 self.switch_ms, len(items) - pos)
         return True
+
+    def inject(self, screen, n_delete, insert, group, reset_after, switch, attempt):
+        """Стереть n_delete последних элементов screen и набрать insert.
+        События пользователя, пришедшие до метки, разбираются в finish_window."""
+        self.ignoring = True
+        self.injected = []
+        self.window = []
+        self.fix = dict(screen=screen, n=n_delete, insert=insert, group=group,
+                        reset_after=reset_after, attempt=attempt)
+        for _ in range(n_delete):
+            self.tap(KC_BACKSPACE)
+        self.switch_ms = 0.0
+        if switch:
+            t = time.monotonic()
+            self.set_group(group)
+            self.switch_ms = (time.monotonic() - t) * 1000
+        for it in insert:
+            self.tap(it.kc, it.shift)
+        self.tap(KC_MARKER)
+
+    def finish_window(self):
+        """Наша вставка дошла (пришла метка): сверяем экран с задуманным."""
+        fix, window, ours = self.fix, self.window, self.injected
+        self.fix = None
+        screen, n, insert = fix['screen'], fix['n'], fix['insert']
+        actual = list(screen)
+        intended = screen[:len(screen) - n] + list(insert)
+        next_ins = iter(insert)
+        p = 0
+        user_shift = False
+        user_typed = False
+        for etype, kc in window:
+            if p < len(ours) and (etype, kc) == ours[p]:      # наше событие
+                p += 1
+                if etype == KEY_PRESS:
+                    if kc == KC_BACKSPACE:
+                        if actual:
+                            actual.pop()
+                    elif kc in PRINTABLE or kc == KC_SPACE:
+                        actual.append(next(next_ins))
+                continue
+            # событие пользователя
+            if kc in KC_SHIFT:
+                user_shift = etype == KEY_PRESS
+                continue
+            if kc in MODIFIERS or kc == KC_MARKER or etype != KEY_PRESS:
+                continue
+            if kc in PRINTABLE or kc == KC_SPACE:
+                it = Item(kc, user_shift if kc != KC_SPACE else False,
+                          None if kc == KC_SPACE else fix['group'])
+                actual.append(it)
+                intended.append(it)
+                user_typed = True
+            elif kc == KC_BACKSPACE:
+                if actual:
+                    actual.pop()
+                if intended:
+                    intended.pop()
+                user_typed = True
+            else:
+                # Enter, стрелки и т.п. посреди вставки — восстановить нельзя
+                log.info('во время исправления нажата служебная клавиша, сброс')
+                self.reset()
+                return
+        if [id(i) for i in actual] != [id(i) for i in intended]:
+            k = 0
+            while k < min(len(actual), len(intended)) and actual[k] is intended[k]:
+                k += 1
+            if fix['attempt'] >= 3:
+                log.warning('не удалось догнать ввод, сброс')
+                self.reset()
+                return
+            log.info('во время исправления был ввод, допечатываю (%d символов)',
+                     len(intended) - k)
+            redo = [Item(i.kc, i.shift, i.group if i.kc == KC_SPACE else fix['group'])
+                    for i in intended[k:]]
+            # подменяем элементы, чтобы следующая сверка шла по новым id
+            intended = intended[:k] + redo
+            self.inject(actual, len(actual) - k, redo, fix['group'],
+                        fix['reset_after'], switch=False, attempt=fix['attempt'] + 1)
+            return
+        if fix['reset_after']:
+            self.reset()
+            return
+        self.rebuild_tail(intended)
+        if user_typed:
+            self.last_fix = None
+            self.pending.clear()
+
+    def rebuild_tail(self, items):
+        tail = []
+        for it in items:
+            if it.kc == KC_SPACE:
+                tail.append(SPACE)
+                continue
+            if not tail or tail[-1] is SPACE:
+                tail.append(Token(it.group if it.group is not None else self.group()))
+            tail[-1].keys.append((it.kc, it.shift))
+        self.tail = tail
+        self.open = bool(tail) and tail[-1] is not SPACE
 
     # ---------------- обработка событий
 
@@ -487,13 +604,12 @@ class Punto:
             start, orig = self.last_fix
             words = [interpret(e.keys, self.lang(orig)) for e in self.tail[start:]
                      if e is not SPACE]
-            if self.retype(start, orig):
+            if self.retype(start, orig, reset_after=True):
                 for w in words:
                     add_exception(w)
                     self.engine.exceptions.add(w.lower())
                 log.info('отменено, добавлено в исключения')
             self.last_fix = None
-            self.reset()
             return
         # ручной перевод последнего слова (с хвостовыми пробелами)
         i = len(self.tail) - 1
@@ -507,8 +623,10 @@ class Punto:
 
     def handle(self, etype, kc):
         if self.ignoring:
+            self.window.append((etype, kc))
             if etype == KEY_RELEASE and kc == KC_MARKER:
                 self.ignoring = False
+                self.finish_window()
             return
         if etype == BUTTON_PRESS:
             self.reset()

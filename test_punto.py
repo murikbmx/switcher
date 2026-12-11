@@ -16,8 +16,8 @@ MODEL = BigramModel(os.path.expanduser('~/.cache/punto-linux/bigrams.json'))
 
 
 class FakePunto(Punto):
-    """Punto с подменённым X: tap() печатает в self.screen, вставка «эхом»
-    возвращается в очередь событий, как это делает XRecord."""
+    """Punto с подменённым X. События доставляются в «окно» (self.screen)
+    в порядке потока, как их видит XRecord; наша вставка тоже идёт в поток."""
 
     def __init__(self, group=0):
         self.cfg = dict(punto.DEFAULT_CONFIG, notify=False)
@@ -28,10 +28,13 @@ class FakePunto(Punto):
         self.mods, self.tail, self.pending = set(), [], []
         self.open, self.last_fix, self.ignoring = False, None, False
         self.focus, self.excluded = 1, False
+        self.ev_srv, self.ev_got = 0, 0.0
+        self.injected, self.window, self.fix = [], [], None
+        self.switch_ms = 0.0
         self.screen = ''
         self.cur_group = group
-        self.echo = []
-        self.ev_srv, self.ev_got = 0, 0.0
+        self.stream = []          # ещё не доставленные наши события
+        self.down = set()
 
     def group(self):
         return self.cur_group
@@ -45,30 +48,54 @@ class FakePunto(Punto):
     def set_group(self, g):
         self.cur_group = g
 
-    def _type(self, kc, shift):
-        if kc == KC_BACKSPACE:
-            self.screen = self.screen[:-1]
-        elif kc == KC_SPACE:
-            self.screen += ' '
-        elif kc in KEYMAP:
-            base = 0 if self.cur_group == 0 else 2
-            self.screen += KEYMAP[kc][base + (1 if shift else 0)]
+    def fake(self, kc, press):
+        ev = (KEY_PRESS if press else KEY_RELEASE, kc)
+        self.injected.append(ev)
+        self.stream.append(ev)
 
     def tap(self, kc, shift=False):
-        self._type(kc, shift)
-        self.echo += [(KEY_PRESS, kc), (KEY_RELEASE, kc)]
+        if shift:
+            self.fake(50, True)
+        self.fake(kc, True)
+        self.fake(kc, False)
+        if shift:
+            self.fake(50, False)
+
+    def deliver(self, ev):
+        etype, kc = ev
+        if etype == KEY_PRESS:
+            self.down.add(kc)
+            shift = bool(self.down & {50, 62})
+            if kc == KC_BACKSPACE:
+                self.screen = self.screen[:-1]
+            elif kc == KC_SPACE:
+                self.screen += ' '
+            elif kc in KEYMAP:
+                base = 0 if self.cur_group == 0 else 2
+                self.screen += KEYMAP[kc][base + (1 if shift else 0)]
+        else:
+            self.down.discard(kc)
+        self.handle(etype, kc)
+
+    def flush(self, limit=None):
+        n = 0
+        while self.stream and (limit is None or n < limit):
+            self.deliver(self.stream.pop(0))
+            n += 1
+
+    def user_keys(self, kc, shift=False):
+        evs = []
+        if shift:
+            evs.append((KEY_PRESS, 50))
+        evs += [(KEY_PRESS, kc), (KEY_RELEASE, kc)]
+        if shift:
+            evs.append((KEY_RELEASE, 50))
+        return evs
 
     def press(self, kc, shift=False):
-        """Реальное нажатие пользователя."""
-        if shift:
-            self.handle(KEY_PRESS, 50)
-        self._type(kc, shift)
-        self.handle(KEY_PRESS, kc)
-        self.handle(KEY_RELEASE, kc)
-        if shift:
-            self.handle(KEY_RELEASE, 50)
-        while self.echo:                       # эхо нашей вставки
-            self.handle(*self.echo.pop(0))
+        for ev in self.user_keys(kc, shift):
+            self.deliver(ev)
+        self.flush()
 
     def type_text(self, text, lang='en'):
         for ch in text:
@@ -78,11 +105,43 @@ class FakePunto(Punto):
                 kc, shift = keys_for(ch, lang)[0]
                 self.press(kc, shift)
 
+    def type_during(self, text, after, lang='en'):
+        """Нажатия пользователя, вклинившиеся после `after` наших событий."""
+        self.flush(after)
+        for ch in text:
+            if ch == ' ':
+                evs = self.user_keys(KC_SPACE)
+            else:
+                evs = self.user_keys(*keys_for(ch, lang)[0])
+            for ev in evs:
+                self.deliver(ev)
+        self.flush()
+
     def pause(self):
         self.handle(KEY_PRESS, KC_PAUSE)
         self.handle(KEY_RELEASE, KC_PAUSE)
-        while self.echo:
-            self.handle(*self.echo.pop(0))
+        self.flush()
+
+
+class SlowGroupPunto(FakePunto):
+    """Раскладка меняется не сразу, а после доставки ещё N событий потока
+    (как при зависании GNOME), а пользовательские буквы до этого — в старой."""
+
+    def __init__(self, group=0, lag=6):
+        super().__init__(group)
+        self.lag = lag
+        self.switch_to = None
+        self.countdown = 0
+
+    def set_group(self, g):
+        self.switch_to, self.countdown = g, self.lag
+
+    def deliver(self, ev):
+        if self.switch_to is not None:
+            self.countdown -= 1
+            if self.countdown < 0:
+                self.cur_group, self.switch_to = self.switch_to, None
+        super().deliver(ev)
 
 
 class TestPunto(unittest.TestCase):
@@ -162,11 +221,52 @@ class TestPunto(unittest.TestCase):
         p.type_text('ghbdtn ')
         self.assertEqual(p.screen, 'ghbdtn ')
 
+    def space_no_flush(self, p):
+        for ev in p.user_keys(KC_SPACE):
+            p.deliver(ev)
+
+    def test_typing_during_fix_before_backspaces(self):
+        p = FakePunto(group=0)
+        p.type_text('ghbdtn')
+        self.space_no_flush(p)
+        p.type_during('rfr ', after=0)        # всё набрано до наших ⌫
+        self.assertEqual(p.screen, 'привет как ')
+
+    def test_typing_during_fix_in_middle(self):
+        p = FakePunto(group=0)
+        p.type_text('ghbdtn')
+        self.space_no_flush(p)
+        p.type_during('rf', after=9)          # посреди стирания
+        p.type_text('r ')
+        self.assertEqual(p.screen, 'привет как ')
+
+    def test_typing_during_fix_after_retype(self):
+        p = FakePunto(group=0)
+        p.type_text('ghbdtn')
+        self.space_no_flush(p)
+        p.type_during('rfr ', after=30)       # во время набора
+        self.assertEqual(p.screen, 'привет как ')
+
+    def test_next_word_still_checked(self):
+        p = FakePunto(group=0)
+        p.type_text('ghbdtn')
+        self.space_no_flush(p)
+        p.type_during('rf', after=5)
+        p.type_text('r ltkf ')
+        self.assertEqual(p.screen, 'привет как дела ')
+
+    def test_typing_while_gnome_lags(self):
+        p = SlowGroupPunto(group=0, lag=20)
+        p.type_text('ghbdtn')
+        self.space_no_flush(p)
+        p.type_during('rfr ', after=14)       # после ⌫, до смены раскладки
+        self.assertEqual(p.screen, 'привет как ')
+
     def test_ignores_own_echo(self):
         p = FakePunto(group=0)
         p.type_text('ghbdtn ')
         self.assertFalse(p.ignoring)
-        self.assertEqual(p.echo, [])
+        self.assertEqual(p.stream, [])
 
 
 if __name__ == '__main__':
