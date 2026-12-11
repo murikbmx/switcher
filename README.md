@@ -80,12 +80,23 @@ python3 punto.py
 После этого программа будет стартовать при каждом входе в систему.
 Лог пишется в `~/.cache/punto-linux.log`.
 
+### Флаги в панели GNOME
+
+`install.sh` заодно ставит расширение `layout-flags@murikbmx.github.com`. Оно
+показывает флаг вместо «en»/«ru» в индикаторе раскладки (🇺🇸 🇷🇺) и в его меню.
+После установки перезапустите GNOME Shell: `Alt+F2`, `r`, `Enter` (в X11) или
+перезайдите в систему. Для цветных флагов нужен шрифт `fonts-noto-color-emoji`.
+
+Выключить: `gnome-extensions disable layout-flags@murikbmx.github.com`.
+
 ### Удаление
 
 ```sh
 pkill -f punto.py
 rm ~/.config/autostart/punto-linux.desktop
 rm -r ~/.config/punto-linux ~/.cache/punto-linux
+gnome-extensions disable layout-flags@murikbmx.github.com
+rm ~/.local/share/gnome-shell/extensions/layout-flags@murikbmx.github.com
 ```
 
 ## Если что-то не работает

@@ -1,0 +1,7 @@
+{
+  "uuid": "layout-flags@murikbmx.github.com",
+  "name": "Layout Flags",
+  "description": "Флаги вместо «en»/«ru» в индикаторе раскладки клавиатуры.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/murikbmx/switcher"
+}
