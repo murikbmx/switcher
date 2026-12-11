@@ -237,6 +237,7 @@ class Punto:
         self.pending = []       # индексы коротких слов в tail, ждущих решения
         self.last_fix = None    # (start_index, исходная группа) последнего автоисправления
         self.ignoring = False
+        self._bus = None            # соединение D-Bus (gi), False — нет gi
         self.dbus_retry_at = 0.0    # когда снова пробовать D-Bus
         self.focus = None
         self.excluded = False
@@ -303,12 +304,33 @@ class Punto:
         layout = self.cfg['layouts'].get(self.lang(target))
         if not layout:
             return False
+        args = ('org.gnome.Shell', '/com/github/murikbmx/Switcher',
+                'com.github.murikbmx.Switcher', 'Activate')
+        if self._bus is None:
+            try:
+                from gi.repository import Gio, GLib
+                self._bus = (Gio.bus_get_sync(Gio.BusType.SESSION), Gio, GLib)
+            except Exception:
+                self._bus = False
+        if self._bus:
+            # Шлём без ожидания ответа: группа XKB меняется в самом начале
+            # обработки, а ответ GNOME приходит заметно позже (обновление
+            # индикатора и пр.). Успех проверяет wait_group().
+            bus, Gio, GLib = self._bus
+            try:
+                msg = Gio.DBusMessage.new_method_call(*args)
+                msg.set_body(GLib.Variant('(s)', (layout,)))
+                msg.set_flags(Gio.DBusMessageFlags.NO_REPLY_EXPECTED)
+                bus.send_message(msg, Gio.DBusSendMessageFlags.NONE)
+                return True
+            except Exception:
+                log.exception('D-Bus')
+                return False
         try:
-            r = subprocess.run(
-                ['gdbus', 'call', '--session', '--dest', 'org.gnome.Shell',
-                 '--object-path', '/com/github/murikbmx/Switcher',
-                 '--method', 'com.github.murikbmx.Switcher.Activate', layout],
-                capture_output=True, text=True, timeout=1)
+            r = subprocess.run(['gdbus', 'call', '--session', '--dest', args[0],
+                                '--object-path', args[1], '--method',
+                                f'{args[2]}.{args[3]}', layout],
+                               capture_output=True, text=True, timeout=1)
         except (OSError, subprocess.TimeoutExpired):
             return False
         return r.returncode == 0 and 'true' in r.stdout

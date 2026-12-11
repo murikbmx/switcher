@@ -3,7 +3,8 @@
 //    индикатор и раскладка в окнах не расходились.
 import Gio from 'gi://Gio';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import {getInputSourceManager} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
+import {getKeyboardManager} from 'resource:///org/gnome/shell/misc/keyboardManager.js';
+import {getInputSourceManager, INPUT_SOURCE_TYPE_XKB} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 
 const DBUS_PATH = '/com/github/murikbmx/Switcher';
 const DBUS_IFACE = `
@@ -73,11 +74,26 @@ export default class LayoutFlags extends Extension {
     // ---- D-Bus
 
     Activate(layout) {
-        const source = Object.values(this._manager.inputSources)
+        const manager = this._manager;
+        const source = Object.values(manager.inputSources)
             .find(s => layoutOf(s) === layout || s.id === layout);
         if (!source)
             return false;
-        source.activate(false);
+        if (source === manager.currentSource)
+            return true;
+        // Быстрый путь для обычных раскладок XKB. Штатный activate() замораживает
+        // клавиатуру до ответа IBus (~200 мс) — перенабор слова ждал бы его.
+        // Для XKB-источников движок IBus всё равно один (xkb:us::eng), так что
+        // достаточно переключить группу и сообщить менеджеру о смене источника.
+        const current = manager.currentSource;
+        if (source.type === INPUT_SOURCE_TYPE_XKB &&
+            (!current || current.type === INPUT_SOURCE_TYPE_XKB) &&
+            typeof manager._currentInputSourceChanged === 'function') {
+            getKeyboardManager().apply(source.xkbId);
+            manager._currentInputSourceChanged(source);
+        } else {
+            source.activate(false);
+        }
         return true;
     }
 
