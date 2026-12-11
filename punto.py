@@ -35,10 +35,13 @@ EXCEPTIONS_FILE = os.path.join(CONFIG_DIR, 'exceptions.txt')
 CACHE_FILE = os.path.expanduser('~/.cache/punto-linux/bigrams.json')
 
 DEFAULT_CONFIG = {
-    # 'gnome' — нажать сочетание переключения GNOME (индикатор остаётся
-    # в синхроне); 'xkb' — переключить группу XKB напрямую.
-    'switch_method': 'gnome',
+    # 'auto' — через расширение GNOME по D-Bus, если его нет — сочетанием
+    # клавиш, в крайнем случае напрямую через XKB;
+    # 'dbus' / 'hotkey' / 'xkb' — только этот способ (с откатом на XKB).
+    'switch_method': 'auto',
     'gnome_hotkey': ['Super_L', 'space'],
+    # раскладка XKB для каждого языка (для переключения через D-Bus)
+    'layouts': {'en': 'us', 'ru': 'ru'},
     # группы XKB: какая группа какой язык
     'groups': {'en': 0, 'ru': 1},
     # WM_CLASS окон, где автопереключение не работает (вручную по Pause — работает)
@@ -234,6 +237,7 @@ class Punto:
         self.pending = []       # индексы коротких слов в tail, ждущих решения
         self.last_fix = None    # (start_index, исходная группа) последнего автоисправления
         self.ignoring = False
+        self.dbus_retry_at = 0.0    # когда снова пробовать D-Bus
         self.focus = None
         self.excluded = False
 
@@ -287,21 +291,54 @@ class Punto:
         xlib.XFlush(self.dpy)
         time.sleep(self.delay)
 
+    def wait_group(self, target, timeout=0.5):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.group() == target:
+                return True
+            time.sleep(0.005)
+        return False
+
+    def switch_dbus(self, target):
+        layout = self.cfg['layouts'].get(self.lang(target))
+        if not layout:
+            return False
+        try:
+            r = subprocess.run(
+                ['gdbus', 'call', '--session', '--dest', 'org.gnome.Shell',
+                 '--object-path', '/com/github/murikbmx/Switcher',
+                 '--method', 'com.github.murikbmx.Switcher.Activate', layout],
+                capture_output=True, text=True, timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0 and 'true' in r.stdout
+
+    def switch_hotkey(self):
+        if not self.switch_keys:
+            return False
+        for kc in self.switch_keys:
+            xtst.XTestFakeKeyEvent(self.dpy, kc, True, 0)
+        for kc in reversed(self.switch_keys):
+            xtst.XTestFakeKeyEvent(self.dpy, kc, False, 0)
+        xlib.XFlush(self.dpy)
+        return True
+
     def set_group(self, target):
         if self.group() == target:
             return
-        if self.cfg['switch_method'] == 'gnome' and self.switch_keys:
-            for kc in self.switch_keys:
-                xtst.XTestFakeKeyEvent(self.dpy, kc, True, 0)
-            for kc in reversed(self.switch_keys):
-                xtst.XTestFakeKeyEvent(self.dpy, kc, False, 0)
-            xlib.XFlush(self.dpy)
-            deadline = time.time() + 0.5
-            while time.time() < deadline:
-                time.sleep(0.01)
-                if self.group() == target:
-                    return
-            log.warning('сочетание GNOME не переключило раскладку, переключаю через XKB')
+        method = self.cfg['switch_method']
+        if method in ('auto', 'dbus') and time.time() >= self.dbus_retry_at:
+            if self.switch_dbus(target) and self.wait_group(target):
+                return
+            if method == 'auto':
+                self.dbus_retry_at = time.time() + 60   # расширения нет — попробуем позже
+                log.warning('расширение GNOME недоступно по D-Bus, '
+                            'переключаю сочетанием клавиш')
+        if method in ('auto', 'hotkey', 'gnome') and self.switch_hotkey() \
+                and self.wait_group(target):
+            return
+        log.warning('раскладка не переключилась через GNOME, переключаю через XKB '
+                    '(индикатор GNOME может не совпадать)')
         xlib.XkbLockGroup(self.dpy, XKB_USE_CORE_KBD, target)
         xlib.XSync(self.dpy, False)
 
