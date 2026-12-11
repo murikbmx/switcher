@@ -385,12 +385,11 @@ class Punto:
             return
         method = self.cfg['switch_method']
         if method in ('auto', 'dbus') and self.ext_ok:
-            # Сами переключаем группу XKB — мгновенно, без главного цикла GNOME
-            # (он бывает занят сотни мс), — и асинхронно сообщаем GNOME,
-            # чтобы обновились индикатор и порядок Super+Space.
-            self.lock_group(target)
-            self.switch_dbus(target)
-            return
+            # Переключаем через GNOME и ждём, пока группа реально сменится:
+            # прямой XkbLockGroup mutter сразу откатывает на свою раскладку.
+            if self.switch_dbus(target) and self.wait_group(target, 1.5):
+                return
+            log.warning('GNOME не переключил раскладку за 1.5 с')
         if method in ('auto', 'hotkey', 'gnome') and self.switch_hotkey() \
                 and self.wait_group(target):
             return
