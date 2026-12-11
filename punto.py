@@ -239,8 +239,7 @@ class Punto:
         self.ignoring = False
         self.ev_srv, self.ev_got = 0, 0.0
         self._bus = None            # соединение D-Bus (gi), False — нет gi
-        self.ext_checked_at = -1e9   # когда проверяли расширение GNOME
-        self.ext_ok = False
+        self.ext_ok = False         # отвечает ли расширение GNOME (см. ext_watch)
         self.focus = None
         self.excluded = False
 
@@ -347,32 +346,35 @@ class Punto:
         xlib.XFlush(self.dpy)
         return True
 
-    def extension_available(self):
-        """Отвечает ли расширение GNOME (проверка не чаще раза в минуту)."""
-        now = time.time()
-        if now < self.ext_checked_at + 60:
-            return self.ext_ok
-        self.ext_checked_at = now
-        self.ext_ok = False
+    def ext_watch(self):
+        """Фоновый поток: раз в минуту проверяет, отвечает ли расширение GNOME.
+        Проверка может ждать занятую оболочку, поэтому не на пути исправления."""
+        while True:
+            time.sleep(60)
+            self.check_extension()
+
+    def check_extension(self):
+        was = self.ext_ok
+        ok = False
         try:
             from gi.repository import Gio
             bus = Gio.bus_get_sync(Gio.BusType.SESSION)
             bus.call_sync('org.gnome.Shell', '/com/github/murikbmx/Switcher',
                           'com.github.murikbmx.Switcher', 'Current',
-                          None, None, 0, 300, None)
-            self.ext_ok = True
+                          None, None, 0, 2000, None)
+            ok = True
         except Exception:
             try:
-                self.ext_ok = subprocess.run(
+                ok = subprocess.run(
                     ['gdbus', 'call', '--session', '--dest', 'org.gnome.Shell',
                      '--object-path', '/com/github/murikbmx/Switcher', '--method',
                      'com.github.murikbmx.Switcher.Current'],
-                    capture_output=True, timeout=1).returncode == 0
+                    capture_output=True, timeout=2).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        if not self.ext_ok:
-            log.warning('расширение GNOME недоступно по D-Bus')
-        return self.ext_ok
+        self.ext_ok = ok
+        if ok != was:
+            log.info('расширение GNOME %s', 'доступно' if ok else 'недоступно по D-Bus')
 
     def lock_group(self, target):
         xlib.XkbLockGroup(self.dpy, XKB_USE_CORE_KBD, target)
@@ -382,7 +384,7 @@ class Punto:
         if self.group() == target:
             return
         method = self.cfg['switch_method']
-        if method in ('auto', 'dbus') and self.extension_available():
+        if method in ('auto', 'dbus') and self.ext_ok:
             # Сами переключаем группу XKB — мгновенно, без главного цикла GNOME
             # (он бывает занят сотни мс), — и асинхронно сообщаем GNOME,
             # чтобы обновились индикатор и порядок Super+Space.
@@ -611,6 +613,9 @@ class Punto:
             xtst.XRecordFreeData(data)
 
         self._cb = RECORD_CB(callback)
+        if self.cfg['switch_method'] in ('auto', 'dbus'):
+            self.check_extension()
+            threading.Thread(target=self.ext_watch, daemon=True).start()
         threading.Thread(target=self.worker, daemon=True).start()
 
         def stop(*_):
